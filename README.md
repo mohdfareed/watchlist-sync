@@ -1,87 +1,78 @@
 # watchlist-sync
 
-Plex and Trakt watchlist media management through Scryer:
+Trigger two Scryer GraphQL operations at startup and on independent timers.
 
-- Add to watchlist → request and monitor the movie/show.
-- Remove from both watchlists → unmonitor, keeping downloaded files.
+| Operation | Scope | Default interval |
+| --- | --- | --- |
+| `syncAllLists(scope: PERSONAL)` | Key owner's enabled personal lists | 60 s |
+| `triggerJob(jobKey: MEDIA_SERVER_SIGNAL_SYNC)` | Enabled servers | 15 min |
 
-Only Trakt's native movie/show watchlist is included. Custom lists, Backlog,
-and history are excluded. A title stays monitored while present in either
-source.
+Scryer runs the jobs asynchronously. Check **Lists** and **System → Jobs** for
+results. The worker stores only logs. Existing state and tokens stay untouched.
 
-New shows monitor season 1 only; new movies are monitored. Every existing
-title retains its policy, season and episode selections, and specials settings;
-only title monitoring is toggled.
+## Scryer setup
 
-Watchlist membership controls the title-level monitored flag for adopted
-identities. Manual changes to that flag are corrected on later polls; completed
-episode/season selections are preserved across removal and re-addition.
+Use Scryer 0.23.2 or later. Configure these under the API key owner's account.
 
-File deletion is manual through Plex. This tool never deletes media.
+1. **Settings → Plugins**. Install the Plex and Trakt list providers you use.
+2. **Lists**. Link each account and follow its personal watchlist. Enable only
+   the personal lists you want refreshed. Select **Add** and route movies
+   to `MONITORED` and shows to `PILOT`.
+3. **On leave**. Use `UNMONITOR` for Plex. For Trakt, use `KEEP` if you track
+   plays there. Trakt drops a show after one watched episode. With `KEEP`,
+   manual removals also leave monitoring unchanged.
+4. **Integrations → Media Servers**. Set the Plex base URL to
+   `http://plex:32400` on the shared homelab Docker network. Select the server,
+   enable linking and link Plex in **Profile**. Run **System → Jobs → Media
+   Server Signal Sync** and verify **Watch history** shows a full read.
+5. **Profile → API keys**. Create a key for that user. Allow personal lists,
+   `ManageTitles` on target libraries and `ManageSystemSettings` for the
+   server-wide watch sync.
 
-## Configuration
+Scryer's `UNMONITOR` only covers titles the list added. Empty fetches skip
+removals. Check existing titles and re-additions manually.
 
-Required environment variables:
+## Rules → Lifecycle Rules
 
-- `SCRYER_URL`: Scryer base URL, without `/graphql`.
-- `SCRYER_API_KEY`: API key whose owner has `View` and
-  `ManageTitles` access to the target libraries. Create it under
-  **Profile → API keys**.
+Enable **Lifecycle**. Scope both rules to your TV library, set grace to zero
+and schedule every 15 minutes. Preview each before enabling it. Check other
+enabled rules before turning off **Pause all actions**.
 
-The tool uses Scryer’s default library for the matched movie, series, or anime
-facet and preserves its quality-profile defaults. New titles are added through
-Scryer’s title-management API, which starts acquisition directly.
+- **Starter templates → Pulsarr: Pilot Rolling**. Starting the pilot triggers
+  the rest of season 1. The next season starts with two episodes remaining.
+  This can re-enable manually skipped episodes on existing shows.
+- **Unmonitor completed seasons**. Create a custom season rule with the Rego
+  below. It requires one viewer to finish all known episodes and skips
+  specials. Incomplete episode metadata can make an airing season appear
+  finished. Verify monitoring is off before deleting files in Plex.
 
-Optional:
+```rego
+package rules
+import rego.v1
 
-- `TRAKT_CLIENT_ID`: enable Trakt alongside Plex; supply it from the existing
-  1Password Media Environment. No client secret is required.
-- `CONFIG_DIR`: authentication, state, and logs; default `/config`.
-  Set a writable directory for local runs.
-- `LOG_LEVEL`: console verbosity; default `INFO`.
-- `SYNC_INTERVAL_SEC`: seconds between polling attempts; default `30`.
+unmonitor_season if {
+    input.season.season_number > 0
+    input.season.facts.monitored == true
+    total := input.season.facts.episode_count
+    is_number(total)
+    total > 0
+
+    some progress in input.facts.season_progress
+    progress.season_number == input.season.season_number
+    progress.aired_episode_count == total
+    count(input.season.facts.watched_by_user_ids) > 0
+}
+```
 
 ## Run
 
-```sh
-./scripts/docker.sh
-```
-
-Authorize Plex using the link in the first-run logs. Keep the `/config` volume
-across container updates: `state.json` retains adopted identities, grace
-deadlines and unfinished changes. Keep it to recover interrupted additions and
-removals safely. Ownership is retained after removal so a late-created title
-can still be unmonitored. Existing pending requests are left alone while absent;
-if approval later creates a title, its monitoring is corrected automatically.
-
-With Trakt enabled, authorize once at <https://auth.trakt.tv/activate> using
-`pairing.user_code` in `CONFIG_DIR/trakt-auth.json`. For Docker, read it with:
+Export `SCRYER_URL` (base URL without `/graphql`) and `SCRYER_API_KEY`.
+Optional settings are `SYNC_INTERVAL_SEC` for lists and `LOG_LEVEL` (default
+`INFO`). Logs rotate at `CONFIG_DIR/watchlist-sync.log` (default `/config`).
 
 ```sh
-docker compose -f docker/compose.yaml exec -w /config watchlist-sync \
-  python -c \
-'import json;print(json.load(open("trakt-auth.json"))["pairing"]["user_code"])'
+./scripts/docker.sh  # foreground
 ```
-
-Treat the code and authentication file as private.
-Pairing continues across polls and restarts. Saved tokens refresh automatically;
-revoked or unusable refresh tokens require authorization again. Keep the file
-with the state volume. If it is corrupt or unwritable, restore valid storage
-before restarting. Authorization codes and tokens never appear in service logs.
-
-Polling provides eventual convergence, not an atomic add/remove transaction.
-An in-flight addition may briefly monitor an item removed from the watchlist;
-later successful polls correct it. Failed source reads preserve that source's
-last complete membership. Trakt pagination must finish before its snapshot is
-accepted. Scryer changes wait until every enabled source has supplied a complete
-snapshot at least once. Grace deadlines survive restarts; additions wait for a
-successful read that confirms membership before being released.
-
-When upgrading an older unversioned state file, saved grace deadlines are
-retained. Its snapshots cannot prove title ownership, so only current entries
-are adopted; older absent entries are left untouched.
-
-File logs: `CONFIG_DIR/watchlist-sync.log`.
 
 For background operation:
 

@@ -7,7 +7,7 @@ COPY pyproject.toml uv.lock README.md ./
 COPY app/ app/
 RUN uv sync --locked --no-dev --no-editable --no-cache
 
-# Keep credentials writable without running the application as root.
+# Keep logs writable without running the application as root.
 RUN install -d -m 700 -o 10001 -g 10001 /config
 USER 10001:10001
 

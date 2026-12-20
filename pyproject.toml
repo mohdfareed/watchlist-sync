@@ -1,7 +1,7 @@
 [project]
 name = "watchlist-sync"
 version = "1.1.0"
-description = "Personal Plex and Trakt watchlist requests and monitoring through Scryer."
+description = "Schedule Scryer personal list and watch-history syncs."
 readme = "README.md"
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -10,8 +10,7 @@ readme = "README.md"
 
 requires-python = ">=3.14"
 dependencies = [
-  "PlexAPI>=4.18.2,<5",
-  "PyJWT[crypto]>=2.13,<3",
+  "requests>=2.32,<3",
   "requests>=2.34,<3",
   "pydantic-settings>=2.13,<3",
   "pydantic>=2.13,<3",
@@ -21,7 +20,6 @@ dependencies = [
 [dependency-groups]
 dev = [
   "pyright>=1.1",
-  "pytest>=9.1",
   "ruff>=0.15",
   "typos>=1.50",
 ]
@@ -51,6 +49,3 @@ select = ["E", "F", "I", "W", "RUF"]
 [tool.pyright]
 typeCheckingMode = "standard"
 useLibraryCodeForTypes = true
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]

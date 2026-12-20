@@ -10,43 +10,21 @@
 - Compose builds directly from Git. No registry or publishing pipeline.
 - The tool is named `watchlist-sync`; its Python package lives in `app/`.
   Keep container files at `docker/` and use the `python -m app` entrypoint.
-- Docker runs as UID/GID 10001 with persistent authentication in `/config`.
+- Docker runs as UID/GID 10001 with rotating logs in `/config`.
   No media mounts or inbound ports.
 - Do not deploy, publish, or mutate live service data without explicit approval.
 
 ## Behavior
 
-- Watchlist addition → adopt an exact-ID existing title or request a new title
-  in Scryer. New shows select only season 1 using `ADVANCED`; movies use
-  `MONITORED`. Supply the selection atomically on creation, before acquisition.
-- Preserve policy, season/episode selections and specials settings for ALL
-  existing titles, including adoption, retry and removal/re-addition. Only
-  toggle title monitoring; never expand existing scopes.
-- Watchlist removal → unmonitor; do not explicitly cancel downloads or delete
-  files.
-- Process existing contents on every startup, then poll for list changes.
-  Also compare saved snapshots to detect net removals made while stopped.
-- Watchlist union membership is authoritative for adopted titles' monitored
-  flags. Reconcile them on each successful poll; retain ownership after removal
-  so delayed/uncertain writes converge automatically to current membership.
-- Title-flag correction and additions preserve manual episode choices.
-- Persist complete snapshots, grace deadlines, adopted identities and
-  unfinished changes in `/config/state.json`. Save atomically before writes
-  and after confirmed outcomes, so uncertain writes remain recoverable.
-  Failed source reads retain prior membership. No activity history or journal.
-- Plex and Trakt's native movie/show watchlists supply union membership.
-  Exclude custom lists, Backlog, and history. Read Scryer's catalog on
-  successful source polls and write only needed changes; no separate Scryer
-  event loop or event bus.
-- No continuous episode/season resets or list-priority machinery.
-- Delegate media operations to Scryer/Weaver. File deletion is manual in Plex;
-  this tool never requests deletion or deletes files.
-- Keep source fetching separate from membership reconciliation. Stage all
-  successful source snapshots before reconciling union membership and removals;
-  retain failed sources' prior membership. No speculative source framework.
-- Use `TRAKT_CLIENT_ID` from the existing 1Password Media Environment.
-  Pair once with the user and persist refreshable tokens privately in `/config`;
-  never log credentials or authorization codes.
+- Request Scryer's personal list sync and media server signal sync at startup.
+  Repeat independently every SYNC_INTERVAL_SEC (default 60) and 15 minutes.
+  A failure in one must not prevent the other. Log requests as queued, not
+  completed. Scryer owns job execution and results.
+- Scryer owns provider authentication, list membership, title acquisition,
+  monitoring, watch history and lifecycle rules. Keep this worker stateless.
+  Do not read, migrate or remove old state or provider credentials.
+- Use only the configured Scryer API key. Never log credentials or raw
+  responses. Never request deletion or download cancellation.
 - Confirm behavioral departures first.
 
 ## Code and documentation

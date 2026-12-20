@@ -1,306 +1,115 @@
-"""Reconcile complete watchlists with adopted Scryer titles."""
+"""Trigger Scryer's native syncs on independent schedules."""
 
 import logging
-from dataclasses import dataclass, field
 from threading import Event
-from time import time
+from time import monotonic
 
-from plexapi.exceptions import PlexApiException
-from pydantic import ValidationError
-from requests import RequestException
+from pydantic import AliasPath, BaseModel, Field, ValidationError
+from requests import RequestException, Session
 
-from app.plex.auth import PlexAuth
-from app.plex.lists import PlexReadError
-from app.plex.lists import read_watchlist as read_plex_watchlist
-from app.scryer.client import ScryerClient, ScryerError
-from app.scryer.media import find_title, list_media_requests, list_titles, matching_items
-from app.scryer.models import Title
-from app.scryer.monitoring import monitor_title, set_title_monitoring
-from app.scryer.requests import add_title, approve_request, retry_search
 from app.settings import Settings
-from app.state import ManagedTitle, StateStore, SyncState
-from app.trakt.auth import TraktError
-from app.trakt.lists import read_watchlist as read_trakt_watchlist
-from app.watchlist import IdentityError, WatchlistItem, WatchlistSnapshot, same_title
 
 _logger = logging.getLogger(__name__)
+_HISTORY_INTERVAL_SEC = 15 * 60
+
+# =============================================================================
+# MARK: Sync schedule
+# =============================================================================
+
+
+def sync(settings: Settings, stop: Event) -> None:
+    """Request both syncs at startup and retry each on its own interval."""
+    _logger.info(
+        "Sync intervals: personal lists %g seconds, watch history %d seconds.",
+        settings.sync_interval_sec,
+        _HISTORY_INTERVAL_SEC,
+    )
+    url = f"{str(settings.scryer_url).rstrip('/')}/graphql"
+    with Session() as session:
+        session.trust_env = False
+        session.headers["Authorization"] = f"Bearer {settings.scryer_api_key.get_secret_value()}"
+
+        next_lists = next_history = monotonic()
+        while not stop.is_set():
+            if monotonic() >= next_lists:
+                result = _post(
+                    session,
+                    url,
+                    "Personal list sync",
+                    "mutation SyncAllLists { syncAllLists(scope: PERSONAL) { subscriptionIds } }",
+                    _ListSync,
+                )
+                if result is not None:
+                    _logger.debug(
+                        "Queued %d personal list subscriptions.", len(result.subscription_ids)
+                    )
+                    if not result.subscription_ids:
+                        _logger.warning(
+                            "No enabled personal lists. Check the API key owner's Lists."
+                        )
+                next_lists = monotonic() + settings.sync_interval_sec
+
+            if not stop.is_set() and monotonic() >= next_history:
+                history = _post(
+                    session,
+                    url,
+                    "Watch-history sync",
+                    "mutation TriggerJob { triggerJob(jobKey: MEDIA_SERVER_SIGNAL_SYNC) { id } }",
+                    _HistorySync,
+                )
+                if history is not None:
+                    _logger.debug("Requested media server signal sync, job %s.", history.job_id)
+                next_history = monotonic() + _HISTORY_INTERVAL_SEC
+
+            stop.wait(max(0, min(next_lists, next_history) - monotonic()))
 
 
 # =============================================================================
-# MARK: Watchlist synchronization
+# MARK: GraphQL acknowledgements
 # =============================================================================
 
 
-def sync_sources(settings: Settings, stop: Event, store: StateStore, plex: PlexAuth) -> None:
-    """Fetch each source, then reconcile their union with failed snapshots retained."""
-    snapshots: list[WatchlistSnapshot] = []
+class _ListSync(BaseModel):
+    subscription_ids: list[str] = Field(
+        validation_alias=AliasPath("syncAllLists", "subscriptionIds")
+    )
+
+
+class _HistorySync(BaseModel):
+    job_id: str = Field(validation_alias=AliasPath("triggerJob", "id"))
+
+
+def _post[T: BaseModel](
+    session: Session, url: str, name: str, query: str, model: type[T]
+) -> T | None:
+    # Keep credentials on the configured host and remote response bodies out of logs.
     try:
-        account = plex.account(stop)
-        if account is not None and not stop.is_set():
-            items = read_plex_watchlist(account, stop)
-            snapshots.append(WatchlistSnapshot(source="plex", items=items))
-    except (PlexReadError, ValidationError) as error:
-        _logger.error(
-            "Plex membership rejected (%s); previous state retained.", type(error).__name__
-        )
-    except (PlexApiException, RequestException) as error:
-        if not stop.is_set():
-            _logger.error("Plex read failed (%s); previous state retained.", type(error).__name__)
+        response = session.post(url, json={"query": query}, timeout=(10, 30), allow_redirects=False)
+        status = response.status_code
+        _logger.debug("%s HTTP %d (%.2fs).", name, status, response.elapsed.total_seconds())
+        if not 200 <= status < 300:
+            hint = (
+                "check SCRYER_API_KEY and permissions"
+                if status in {401, 403}
+                else "check Scryer logs"
+            )
+            _logger.error("%s failed (HTTP %d), %s.", name, status, hint)
+            return None
+        payload = response.json()
+    except ValueError:
+        _logger.error("%s returned invalid JSON. Check SCRYER_URL.", name)
+        return None
+    except RequestException as error:
+        _logger.error("%s failed (%s). Check connectivity.", name, type(error).__name__)
+        return None
 
-    if settings.trakt_client_id is not None and not stop.is_set():
-        try:
-            items = read_trakt_watchlist(settings, stop)
-            snapshots.append(WatchlistSnapshot(source="trakt", items=items))
-        except TraktError as error:
-            _logger.warning("%s Previous Trakt membership retained.", error)
-        except (RequestException, ValidationError, ValueError) as error:
-            _logger.error("Trakt read failed (%s); previous state retained.", type(error).__name__)
-    if not snapshots or stop.is_set():
-        return
-
+    if not isinstance(payload, dict) or payload.get("errors"):
+        _logger.error("%s failed. Check Scryer permissions and service logs.", name)
+        return None
     try:
-        sync_watchlists(settings, stop, store, snapshots)
-    except (ScryerError, IdentityError, ValidationError) as error:
-        if not stop.is_set():
-            message = (
-                str(error) if not isinstance(error, ValidationError) else "Invalid service identity"
-            )
-            _logger.error(
-                "%s Outstanding work retained; retry in %g seconds.",
-                message,
-                settings.sync_interval_sec,
-            )
-
-
-def sync_watchlists(
-    settings: Settings, stop: Event, store: StateStore, snapshots: list[WatchlistSnapshot]
-) -> None:
-    """Stage successful reads together before applying union additions and removals."""
-    now = time()
-    previous = _selections(store.state, now)
-    state = store.observe(snapshots, now)
-    fresh_sources = {snapshot.source for snapshot in snapshots}
-    selections = _selections(state, now, fresh_sources)
-    required_sources = {"plex", "trakt"} if settings.trakt_client_id is not None else {"plex"}
-    if not required_sources <= state.watchlists.keys():
-        store.save(state, observed_sources=fresh_sources)
-        _logger.info("Waiting for the first complete source snapshots before Scryer changes.")
-        return
-
-    # Reject conflicting aliases before accepting membership or changing any title.
-    # Additions and routine polls change only title flags, preserving saved selections.
-    for selection in selections:
-        key = _managed_key(state, selection.item)
-        if key is not None and not any(
-            same_title(state.managed[key].item, entry.item) for entry in previous
-        ):
-            state.managed[key].scope_pending = True
-    for managed in state.managed.values():
-        if not any(same_title(managed.item, selection.item) for selection in selections):
-            managed.scope_pending = False
-            managed.search_pending = False
-    if stop.is_set():
-        return
-    store.save(state, observed_sources=fresh_sources)
-    if not state.managed and not any(selection.ready for selection in selections):
-        return
-
-    with ScryerClient(
-        f"{str(settings.scryer_url).rstrip('/')}/graphql", settings.scryer_api_key
-    ) as client:
-        titles = list_titles(client, stop=stop)
-
-        # Finish independent identities even if another operation needs recovery.
-        for selection in selections:
-            if stop.is_set():
-                return
-            try:
-                _apply_addition(client, store, state, selection, titles, stop)
-            except (ScryerError, IdentityError, ValidationError) as error:
-                _log_retry(selection.item, error)
-
-        # Retain absent ownership so late additions and stale remote writes are corrected.
-        for managed in state.managed.values():
-            if stop.is_set():
-                return
-            if any(same_title(managed.item, selection.item) for selection in selections):
-                continue
-            try:
-                _apply_absence(client, store, state, managed, titles)
-            except (ScryerError, IdentityError, ValidationError) as error:
-                _log_retry(managed.item, error)
-
-
-# =============================================================================
-# MARK: Selection models
-# =============================================================================
-
-
-@dataclass(frozen=True)
-class _Member:
-    source: str
-    id: str
-
-
-@dataclass
-class _Selection:
-    item: WatchlistItem
-    members: list[_Member] = field(default_factory=list)
-    ready: bool = False
-    confirmed: bool = False
-
-
-# =============================================================================
-# MARK: Title changes
-# =============================================================================
-
-
-def _apply_addition(
-    client: ScryerClient,
-    store: StateStore,
-    state: SyncState,
-    selection: _Selection,
-    titles: list[Title],
-    stop: Event,
-) -> None:
-    key = _managed_key(state, selection.item)
-    managed = state.managed.get(key) if key is not None else None
-    if not selection.ready:
-        return
-    # Retained membership can repair completed title flags, but additions need a fresh read.
-    if not selection.confirmed and (
-        managed is None or managed.scope_pending or managed.search_pending
-    ):
-        return
-
-    item = _merge(managed.item, selection.item) if managed else selection.item
-    target = find_title(item, managed.title_id if managed else None, titles)
-    if not selection.confirmed and target is None:
-        return
-    if target is not None:
-        item = _merge(item, target.identity())
-        # Scryer can bridge two source entries that supplied disjoint provider IDs.
-        key = _managed_key(state, item)
-    if key is None:
-        source, value = next(iter(sorted(item.external_ids.items())))
-        key = f"{item.type}:{source}:{value}"
-    managed = state.managed.get(key) or ManagedTitle(item=item)
-    managed.item = item
-    if target is not None:
-        managed.title_id = target.id
-    else:
-        # A deleted title needs its regular scopes enabled when requested again.
-        managed.scope_pending = True
-    state.managed[key] = managed
-
-    # Claim the identity before the first write. A timeout may have succeeded remotely;
-    # retaining this target lets a later removal undo that uncertain addition safely.
-    store.save(state)
-    if target is None:
-        # Reuse the exact-ID request flow even when a previously adopted title vanished.
-        # Keep its old ID until Scryer confirms a replacement so uncertain writes recover.
-        pending = [
-            request
-            for request in matching_items(item, list_media_requests(client))
-            if request.status == "PENDING"
-        ]
-        if len(pending) > 1:
-            raise IdentityError("Multiple pending requests match; resolve duplicates first.")
-        if pending:
-            # A timeout can leave an approved title whose initial search failed.
-            managed.search_pending = True
-            store.save(state)
-            result = approve_request(client, pending[0])
-            managed.title_id = result.title_id
-            managed.search_pending = result.search_pending
-        else:
-            managed.title_id = add_title(client, item)
-            managed.search_pending = False
-        store.save(state)
-        titles[:] = list_titles(client, stop=stop)
-        target = find_title(item, managed.title_id, titles)
-        if target is None:
-            raise ScryerError("Created title is not visible yet; retaining work for retry.")
-        managed.item = _merge(item, target.identity())
-        store.save(state)
-    if managed.scope_pending:
-        monitor_title(client, target, stop)
-        managed.scope_pending = False
-    else:
-        set_title_monitoring(client, target, True)
-    if managed.search_pending:
-        retry_search(client, target.id)
-        managed.search_pending = False
-    for member in selection.members:
-        state.pending[member.source].pop(member.id, None)
-    store.save(state)
-
-
-def _apply_absence(
-    client: ScryerClient,
-    store: StateStore,
-    state: SyncState,
-    managed: ManagedTitle,
-    titles: list[Title],
-) -> None:
-    target = find_title(managed.item, managed.title_id, titles)
-    if target is None:
-        # An empty lookup does not settle an in-flight creation or approval.
-        # Leave pending requests alone; a later-created title will be unmonitored.
-        return
-    managed.title_id = target.id
-    managed.item = _merge(managed.item, target.identity())
-    store.save(state)
-    set_title_monitoring(client, target, False)
-
-
-def _log_retry(item: WatchlistItem, error: Exception) -> None:
-    # Validation errors can contain remote inputs; report only the safe identity summary.
-    message = "Invalid service identity" if isinstance(error, ValidationError) else str(error)
-    _logger.error("%s: %s Outstanding work retained for retry.", item.title, message)
-
-
-# =============================================================================
-# MARK: Membership and identity
-# =============================================================================
-
-
-def _selections(
-    state: SyncState, now: float, fresh_sources: set[str] | None = None
-) -> list[_Selection]:
-    selections: list[_Selection] = []
-    for source, items in state.watchlists.items():
-        for item in items.values():
-            matching = [entry for entry in selections if same_title(entry.item, item)]
-            deadline = state.pending.get(source, {}).get(item.id)
-            # Never release an expired grace deadline on the strength of a stale snapshot.
-            selection = _Selection(
-                item=item,
-                members=[_Member(source, item.id)],
-                ready=deadline is None
-                or (deadline <= now and (fresh_sources is None or source in fresh_sources)),
-                confirmed=fresh_sources is None or source in fresh_sources,
-            )
-            # Coalesce aliases transitively, so two provider entries produce one operation.
-            for entry in matching:
-                selection.item = _merge(selection.item, entry.item)
-                selection.members.extend(entry.members)
-                selection.ready |= entry.ready
-                selection.confirmed |= entry.confirmed
-                selections.remove(entry)
-            selections.append(selection)
-    return selections
-
-
-def _merge(left: WatchlistItem, right: WatchlistItem) -> WatchlistItem:
-    ids = left.external_ids | right.external_ids
-    if any(ids[source] != value for source, value in left.external_ids.items()):
-        raise IdentityError("Conflicting external IDs; correct metadata before retrying.")
-    return right.model_copy(update={"external_ids": ids})
-
-
-def _managed_key(state: SyncState, item: WatchlistItem) -> str | None:
-    matches = [key for key, entry in state.managed.items() if same_title(entry.item, item)]
-    if len(matches) > 1:
-        raise IdentityError("Multiple adopted identities match; review state before retrying.")
-    return next(iter(matches), None)
+        return model.model_validate(payload.get("data"))
+    except ValidationError as error:
+        _logger.error("%s response did not match the expected Scryer schema.", name)
+        for issue in error.errors(include_input=False, include_context=False, include_url=False):
+            _logger.debug("%s schema mismatch at %s (%s).", name, issue["loc"], issue["type"])
+        return None

@@ -18,8 +18,5 @@ uv run --locked pyright
 # Check spelling.
 uv run --locked typos --write-changes
 
-# Run unit tests.
-uv run --locked pytest -q
-
 # Build the wheel and source distribution.
 uv build

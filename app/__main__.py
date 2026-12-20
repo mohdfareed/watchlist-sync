@@ -1,15 +1,12 @@
 """Initialize the application and report its exit status."""
 
 import logging
-from contextlib import closing
 
 from pydantic import ValidationError
 
-from app.plex.auth import PlexAuth
 from app.settings import load_settings
-from app.state import StateError, StateStore
-from app.sync import sync_sources
-from app.worker import run
+from app.sync import sync
+from app.worker import shutdown_event
 
 _logger = logging.getLogger(__package__)
 
@@ -27,13 +24,8 @@ def main() -> int:
         return 1
 
     try:  # Run the main worker.
-        store = StateStore(settings.config_dir / "state.json")
-        with closing(PlexAuth(settings)) as plex:
-            run(lambda stop: sync_sources(settings, stop, store, plex), settings)
-
-    except StateError as error:
-        _logger.error("%s", error)
-        return 1
+        with shutdown_event() as stop:
+            sync(settings, stop)
 
     # Report fatal errors without exposing request URLs, tokens, or response bodies.
     except Exception as error:

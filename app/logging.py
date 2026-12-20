@@ -1,4 +1,4 @@
-"""Rich console output and bounded, plain-text logs beside the saved state."""
+"""Rich console output and bounded, plain-text file logs."""
 
 import logging
 import sys
@@ -18,8 +18,8 @@ from rich.traceback import Traceback
 
 def setup_console_logging() -> RichHandler:
     """Configure Rich console logs and suppress sensitive library diagnostics."""
-    # Treat media titles as text, not Rich markup; never install rich tracebacks.
     console = Console(file=sys.stdout)
+
     # Text's overflow setting alone does not disable Console.print's final crop.
     console.soft_wrap = not console.is_terminal
     handler = _ConsoleLogHandler(
@@ -30,11 +30,11 @@ def setup_console_logging() -> RichHandler:
         markup=False,
         keywords=[],
     )
+
     handler.setFormatter(logging.Formatter("%(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
     logging.basicConfig(level=logging.DEBUG, handlers=[handler], force=True)
 
     # DEBUG file logging must not enable sensitive library HTTP/auth diagnostics.
-    logging.getLogger("plexapi").disabled = True
     logging.getLogger("requests").setLevel(logging.CRITICAL)
     logging.getLogger("urllib3").setLevel(logging.CRITICAL)
     return handler
