@@ -151,12 +151,14 @@ def _read_page(response: Response, requested_page: int) -> _Page:
             f"Trakt watchlist failed (HTTP {response.status_code}); "
             "check connectivity, account access and TRAKT_CLIENT_ID."
         )
-    page = _Page(
-        page=response.headers.get("X-Pagination-Page"),
-        limit=response.headers.get("X-Pagination-Limit"),
-        pages=response.headers.get("X-Pagination-Page-Count"),
-        total=response.headers.get("X-Pagination-Item-Count"),
-        items=response.json(),
+    page = _Page.model_validate(
+        {
+            "page": response.headers.get("X-Pagination-Page"),
+            "limit": response.headers.get("X-Pagination-Limit"),
+            "pages": response.headers.get("X-Pagination-Page-Count"),
+            "total": response.headers.get("X-Pagination-Item-Count"),
+            "items": response.json(),
+        }
     )
     if page.page != requested_page:
         raise TraktError("Trakt returned invalid watchlist pagination; snapshot rejected.")

@@ -48,7 +48,7 @@ def load_settings(logger: logging.Logger) -> Settings:
 class Settings(BaseSettings):
     """Validated service endpoints, credentials, and worker configuration."""
 
-    model_config = SettingsConfigDict(hide_input_in_errors=True)
+    model_config = SettingsConfigDict(hide_input_in_errors=True, env_file=".env")
 
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     config_dir: Path = Path("/config")

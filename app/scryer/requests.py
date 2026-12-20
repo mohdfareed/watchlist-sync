@@ -2,6 +2,8 @@
 
 import logging
 
+from pydantic import JsonValue
+
 from app.watchlist import WatchlistItem
 
 from .client import ScryerClient, ScryerError
@@ -31,11 +33,12 @@ def add_title(client: ScryerClient, item: WatchlistItem) -> str:
     ).search_metadata_multi
     candidates: list[_Candidate] = []
     # Scryer includes anime in both buckets; its anime match is the specific classification.
-    for facet, entries in (
-        ("movie", metadata.movies),
-        ("anime", metadata.anime),
-        ("tv", metadata.series),
-    ):
+    groups: dict[Facet, list[_MetadataItem]] = {
+        "movie": metadata.movies,
+        "anime": metadata.anime,
+        "tv": metadata.series,
+    }
+    for facet, entries in groups.items():
         if (facet == "movie") != (item.type == "movie"):
             continue
         candidates.extend(
@@ -58,10 +61,10 @@ def add_title(client: ScryerClient, item: WatchlistItem) -> str:
     if len(choices) != 1:
         raise ScryerError("Set one default Scryer library for the matched media facet.")
     library = choices[0]
-    options: dict[str, object] = {"monitorType": "MONITORED"}
+    options: dict[str, JsonValue] = {"monitorType": "MONITORED"}
     if facet != "movie":
         options = {"monitorType": "ADVANCED", "monitorSelection": {"seasonNumbers": [1]}}
-    values: dict[str, object] = {
+    values: dict[str, JsonValue] = {
         "libraryId": library.id,
         "facet": "SERIES" if facet == "tv" else facet.upper(),
         "name": entry.name,

@@ -210,10 +210,11 @@ def _save(path: Path, auth: _Authentication) -> None:
 
 
 def _post(session: Session, endpoint: str, payload: dict[str, str]) -> Response:
+    # Keep the previous watchlist token off authentication requests.
+    session.headers.pop("Authorization", None)
     response = session.post(
         f"https://auth.trakt.tv{endpoint}",
         json=payload,
-        headers={"Authorization": None},
         timeout=(10, 30),
         allow_redirects=False,
     )

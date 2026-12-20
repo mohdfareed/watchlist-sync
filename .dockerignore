@@ -1,6 +1,14 @@
-.env
+# Git
 .git
-.venv
+
+# Python
 .ruff_cache
 __pycache__
+
+# UV
+.venv
 dist
+
+# App
+data
+.env

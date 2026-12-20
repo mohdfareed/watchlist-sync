@@ -5,7 +5,7 @@ import re
 from types import TracebackType
 from typing import Self
 
-from pydantic import BaseModel, SecretStr, ValidationError
+from pydantic import BaseModel, JsonValue, SecretStr, ValidationError
 from requests import RequestException, Session
 
 _logger = logging.getLogger(__name__)
@@ -44,7 +44,7 @@ class ScryerClient:
         """Close the HTTP session when leaving the context."""
         self._session.close()
 
-    def query[T: BaseModel](self, query: str, variables: dict[str, object], model: type[T]) -> T:
+    def query[T: BaseModel](self, query: str, variables: dict[str, JsonValue], model: type[T]) -> T:
         """Validate complete GraphQL data as model, raising ScryerError on failure."""
         operation = re.search(r"\b(?:query|mutation)\s+(\w+)", query)
         name = operation[1] if operation else "unnamed"
