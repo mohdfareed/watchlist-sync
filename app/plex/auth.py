@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from threading import Event
-from typing import Callable
+from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -28,61 +28,75 @@ class AuthenticationError(Exception):
     """An authentication failure with a message safe to log."""
 
 
-def authenticate(
-    config_dir: Path, session: Session, stop: Event, *, retry: bool = True
-) -> MyPlexAccount:
-    """Authenticate with retry backoff, safe HTTP diagnostics, and cooperative shutdown."""
-    # Observe only this authentication operation, including PlexAPI's pairing thread.
-    diagnostics = _AuthDiagnostics()
-    session.hooks["response"].append(diagnostics)
-    delay = 60.0
-    try:
-        while not stop.is_set():
-            diagnostics.retry_after = 0.0
-            try:
-                return _authenticate_once(config_dir, session, stop)
-            except (AuthenticationError, PlexApiException, RequestException) as error:
-                if stop.is_set():
-                    break
-                if not retry:
-                    raise
-                detail = (
-                    str(error) if isinstance(error, AuthenticationError) else type(error).__name__
-                )
+class PlexAuth:
+    """Keep a single browser pairing attempt alive across watchlist polls."""
 
-            # Back off failed attempts without blocking cooperative shutdown.
-            wait = max(delay, diagnostics.retry_after)
+    def __init__(self, settings: Settings):
+        self._directory = settings.config_dir / "plex"
+        self._retry_each_poll = settings.trakt_client_id is not None
+        self._session = Session()
+        self._login: MyPlexJWTLogin | None = None
+        self._diagnostics = _AuthDiagnostics()
+        self._retry_at = 0.0
+        self._delay = 60.0
+
+    def close(self) -> None:
+        """Stop any pairing thread before closing its HTTP session."""
+        if self._login is not None:
+            self._login.stop()
+        self._session.close()
+
+    def account(self, stop: Event) -> MyPlexAccount | None:
+        """Return a verified account or skip this poll during pairing or backoff."""
+        if monotonic() < self._retry_at or stop.is_set():
+            return None
+        if self._login is not None and not self._login.finished:
+            return None
+
+        hooks = self._session.hooks["response"]
+        try:
+            if self._login is None:
+                self._diagnostics.retry_after = 0.0
+                hooks.append(self._diagnostics)
+                login = _load_login(self._directory, self._session)
+                if not login.jwtToken:
+                    _start_pairing(login)
+                    self._login = login
+                    return None
+
+                if not login.verifyJWT():
+                    _logger.info("Refreshing the saved Plex credential.")
+                    login.refreshJWT()
+            else:
+                login, self._login = self._login, None
+                if not login.waitForLogin():
+                    raise AuthenticationError("Plex pairing ended without a credential.")
+                _logger.info("Plex returned a credential; verifying signature and account access.")
+
+            account = _verify_account(login, self._directory, self._session, stop)
+        except (AuthenticationError, PlexApiException, RequestException) as error:
+            detail = str(error) if isinstance(error, AuthenticationError) else type(error).__name__
+            if self._retry_each_poll:
+                _logger.error("Plex authentication failed: %s Retrying next poll.", detail)
+                return None
+
+            wait = max(self._delay, self._diagnostics.retry_after)
+            self._retry_at = monotonic() + wait
+            self._delay = min(self._delay * 2, 300.0)
             _logger.error(
-                "Plex authentication failed: %s Retrying in %g seconds; "
+                "Plex authentication failed: %s Retrying on the first poll in at least %g seconds; "
                 "saved credentials retained.",
                 detail,
                 wait,
             )
-            if stop.wait(wait):
-                break
-            delay = min(delay * 2, 300.0)
-    finally:
-        session.hooks["response"].remove(diagnostics)
+            return None
+        finally:
+            # Keep diagnostics attached only while authentication is in progress.
+            if self._login is None:
+                hooks.remove(self._diagnostics)
 
-    raise InterruptedError("Plex authentication cancelled")
-
-
-def with_authentication[T](
-    settings: Settings, func: Callable[[MyPlexAccount], T], stop: Event
-) -> T:
-    """Run the given function with an authenticated Plex account."""
-    with Session() as session:
-        # Let the shared polling loop retry failures when Trakt can still be read.
-        account = authenticate(
-            settings.config_dir, session, stop, retry=settings.trakt_client_id is None
-        )
-        if stop.is_set():
-            raise InterruptedError("Plex read cancelled")
-
-        username: str = str(account.username or "<token>")  # pyright: ignore
-        _logger.debug("Authenticated with Plex using account: %s", username)
-
-        return func(account)
+        self._delay = 60.0
+        return account
 
 
 # =============================================================================
@@ -144,31 +158,18 @@ def _load_login(directory: Path, session: Session) -> MyPlexJWTLogin:
 # =============================================================================
 
 
-def _pair(login: MyPlexJWTLogin, stop: Event) -> None:
-    # Display the short-lived authorization link, never the resulting token or keys.
+def _start_pairing(login: MyPlexJWTLogin) -> None:
+    # PlexAPI polls in its own thread. The worker checks completion on the next poll.
+    login.POLLINTERVAL = 5  # pyright: ignore[reportAttributeAccessIssue]
     try:
-        # PlexAPI infers a literal type for this documented, configurable interval.
-        login.POLLINTERVAL = 5  # pyright: ignore[reportAttributeAccessIssue]
         login.run(timeout=600)  # pyright: ignore[reportUnknownMemberType]
         url = login.oauthUrl()  # pyright: ignore[reportUnknownMemberType]
-        _logger.warning("Authorize Plex in your browser: %s", url)
-        _logger.info("Waiting up to 10 minutes for Plex authorization; checking every 5 seconds.")
-
-        # Wake on shutdown rather than waiting for the whole pairing timeout.
-        while not login.finished:
-            if stop.wait(login.POLLINTERVAL):
-                raise InterruptedError("Plex pairing cancelled")
-
-        if stop.is_set():
-            raise InterruptedError("Plex pairing cancelled")
-
-        if not login.waitForLogin():
-            raise AuthenticationError(
-                "Plex pairing ended without a credential. See the preceding HTTP diagnostics; "
-                "browser sign-in alone does not confirm that this client received access."
-            )
-    finally:
+    except Exception:
         login.stop()
+        raise
+
+    _logger.warning("Authorize Plex in your browser: %s", url)
+    _logger.info("Plex pairing runs in the background for up to 10 minutes, checking every 5s.")
 
 
 # =============================================================================
@@ -176,32 +177,13 @@ def _pair(login: MyPlexJWTLogin, stop: Event) -> None:
 # =============================================================================
 
 
-def _obtain_credential(login: MyPlexJWTLogin, stop: Event) -> None:
-    if not login.jwtToken:  # pyright: ignore[reportUnknownMemberType]
-        _logger.info("No saved Plex credential; starting browser pairing.")
-        _pair(login, stop)
-        _logger.info("Plex returned a credential; verifying signature and account access.")
-        return
-
-    if login.verifyJWT():
-        return
-
-    _logger.info("Refreshing the saved Plex credential.")
-    login.refreshJWT()
-
-
-def _authenticate_once(config_dir: Path, session: Session, stop: Event) -> MyPlexAccount:
-    # Reuse the device identity and obtain a new or refreshed credential if needed.
-    directory = config_dir / "plex"
-    login = _load_login(directory, session)
-    _obtain_credential(login, stop)
-
+def _verify_account(
+    login: MyPlexJWTLogin, directory: Path, session: Session, stop: Event
+) -> MyPlexAccount:
     # Reject missing or invalid credentials before resolving account access.
     token = login.jwtToken  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
     if not isinstance(token, str) or not token.strip():
-        raise AuthenticationError(
-            "Plex pairing did not complete. Check connectivity and run the app again."
-        )
+        raise AuthenticationError("Plex pairing did not complete. Check connectivity.")
 
     if not login.verifyJWT(refreshWithinDays=0):
         raise AuthenticationError(

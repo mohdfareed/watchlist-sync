@@ -9,7 +9,7 @@ from plexapi.exceptions import PlexApiException
 from pydantic import ValidationError
 from requests import RequestException
 
-from app.plex.auth import AuthenticationError, with_authentication
+from app.plex.auth import PlexAuth
 from app.plex.lists import PlexReadError
 from app.plex.lists import read_watchlist as read_plex_watchlist
 from app.scryer.client import ScryerClient, ScryerError
@@ -31,20 +31,18 @@ _logger = logging.getLogger(__name__)
 # =============================================================================
 
 
-def sync_sources(settings: Settings, stop: Event, store: StateStore) -> None:
+def sync_sources(settings: Settings, stop: Event, store: StateStore, plex: PlexAuth) -> None:
     """Fetch each source, then reconcile their union with failed snapshots retained."""
     snapshots: list[WatchlistSnapshot] = []
     try:
-        items = with_authentication(
-            settings, lambda account: read_plex_watchlist(account, stop), stop
-        )
-        snapshots.append(WatchlistSnapshot(source="plex", items=items))
+        account = plex.account(stop)
+        if account is not None and not stop.is_set():
+            items = read_plex_watchlist(account, stop)
+            snapshots.append(WatchlistSnapshot(source="plex", items=items))
     except (PlexReadError, ValidationError) as error:
         _logger.error(
             "Plex membership rejected (%s); previous state retained.", type(error).__name__
         )
-    except AuthenticationError as error:
-        _logger.error("%s Previous Plex membership retained.", error)
     except (PlexApiException, RequestException) as error:
         if not stop.is_set():
             _logger.error("Plex read failed (%s); previous state retained.", type(error).__name__)

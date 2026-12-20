@@ -1,10 +1,11 @@
 """Initialize the application and report its exit status."""
 
 import logging
+from contextlib import closing
 
 from pydantic import ValidationError
 
-from app.plex.auth import AuthenticationError
+from app.plex.auth import PlexAuth
 from app.settings import load_settings
 from app.state import StateError, StateStore
 from app.sync import sync_sources
@@ -27,10 +28,10 @@ def main() -> int:
 
     try:  # Run the main worker.
         store = StateStore(settings.config_dir / "state.json")
-        run(lambda stop: sync_sources(settings, stop, store), settings)
+        with closing(PlexAuth(settings)) as plex:
+            run(lambda stop: sync_sources(settings, stop, store, plex), settings)
 
-    # Report actionable authentication/state failures without exposing credentials.
-    except (AuthenticationError, StateError) as error:
+    except StateError as error:
         _logger.error("%s", error)
         return 1
 
