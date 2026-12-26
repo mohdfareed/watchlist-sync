@@ -15,7 +15,7 @@ from app.logging import setup_console_logging, setup_file_logging
 
 
 def load_settings(logger: logging.Logger) -> Settings:
-    """Load settings from environment variables and validate them."""
+    """Validate worker settings and configure console and file logging."""
 
     # Start logging before validation so configuration failures are visible.
     console_handler = setup_console_logging()

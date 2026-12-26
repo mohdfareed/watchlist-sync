@@ -11,6 +11,7 @@ from app.settings import Settings
 
 _logger = logging.getLogger(__name__)
 _HISTORY_INTERVAL_SEC = 15 * 60
+_STARTUP_RETRY_SEC = 15
 
 # =============================================================================
 # MARK: Sync schedule
@@ -18,7 +19,7 @@ _HISTORY_INTERVAL_SEC = 15 * 60
 
 
 def sync(settings: Settings, stop: Event) -> None:
-    """Request both syncs at startup and retry each on its own interval."""
+    """Request personal list and watch-history syncs on independent schedules."""
     _logger.info(
         "Sync intervals: personal lists %g seconds, watch history %d seconds.",
         settings.sync_interval_sec,
@@ -29,6 +30,8 @@ def sync(settings: Settings, stop: Event) -> None:
         session.trust_env = False
         session.headers["Authorization"] = f"Bearer {settings.scryer_api_key.get_secret_value()}"
 
+        # Docker may restart both containers before Scryer's GraphQL API is ready.
+        startup = True
         next_lists = next_history = monotonic()
         while not stop.is_set():
             if monotonic() >= next_lists:
@@ -39,6 +42,7 @@ def sync(settings: Settings, stop: Event) -> None:
                     "mutation SyncAllLists { syncAllLists(scope: PERSONAL) { subscriptionIds } }",
                     _ListSync,
                 )
+
                 if result is not None:
                     _logger.debug(
                         "Queued %d personal list subscriptions.", len(result.subscription_ids)
@@ -47,7 +51,11 @@ def sync(settings: Settings, stop: Event) -> None:
                         _logger.warning(
                             "No enabled personal lists. Check the API key owner's Lists."
                         )
-                next_lists = monotonic() + settings.sync_interval_sec
+
+                delay = settings.sync_interval_sec
+                if startup and result is None:
+                    delay = min(delay, _STARTUP_RETRY_SEC)
+                next_lists = monotonic() + delay
 
             if not stop.is_set() and monotonic() >= next_history:
                 history = _post(
@@ -59,8 +67,13 @@ def sync(settings: Settings, stop: Event) -> None:
                 )
                 if history is not None:
                     _logger.debug("Requested media server signal sync, job %s.", history.job_id)
-                next_history = monotonic() + _HISTORY_INTERVAL_SEC
 
+                delay = _HISTORY_INTERVAL_SEC
+                if startup and history is None:
+                    delay = _STARTUP_RETRY_SEC
+                next_history = monotonic() + delay
+
+            startup = False
             stop.wait(max(0, min(next_lists, next_history) - monotonic()))
 
 

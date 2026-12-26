@@ -1,4 +1,4 @@
-"""Initialize the application and report its exit status."""
+"""Command-line entry point for the Scryer sync worker."""
 
 import logging
 
@@ -17,7 +17,8 @@ _logger = logging.getLogger(__package__)
 
 
 def main() -> int:
-    """Initialize and run the sync worker, returning a process exit status."""
+    """Run the worker until shutdown and return its exit status."""
+
     try:  # Load and validate settings.
         settings = load_settings(_logger)
     except ValidationError, OSError:

@@ -68,7 +68,7 @@ def setup_file_logging(config_dir: Path) -> None:
 # Keep redirected records intact without Rich's width-constrained table.
 class _ConsoleLogHandler(RichHandler):
     def render_message(self, record: logging.LogRecord, message: str) -> ConsoleRenderable:
-        """Render redirected messages as literal single-line text."""
+        """Format the message for Rich or escape line breaks in redirected output."""
         if self.console.is_terminal:
             return super().render_message(record, message)
 
@@ -83,7 +83,7 @@ class _ConsoleLogHandler(RichHandler):
         traceback: Traceback | None,
         message_renderable: ConsoleRenderable,
     ) -> ConsoleRenderable:
-        """Use Rich's interactive layout only when attached to a terminal."""
+        """Render a Rich console record or a single timestamped line for log collectors."""
         if self.console.is_terminal:
             return super().render(
                 record=record, traceback=traceback, message_renderable=message_renderable

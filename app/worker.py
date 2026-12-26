@@ -2,7 +2,7 @@
 
 import logging
 import signal
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from threading import Event
 
@@ -15,13 +15,13 @@ _logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def shutdown_event() -> Iterator[Event]:
-    """Signal cooperative shutdown on SIGINT or SIGTERM."""
+def shutdown_event() -> Generator[Event]:
+    """Yield a stop event for SIGINT and SIGTERM and restore the handlers on exit."""
     stop = Event()
     handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
 
     try:
-        # Request a cooperative stop so active work can finish and release its resources.
+        # Let the current Scryer request finish before closing the session.
         for signum in handlers:
             signal.signal(signum, lambda _, __: stop.set())
         _logger.info("Worker started.")

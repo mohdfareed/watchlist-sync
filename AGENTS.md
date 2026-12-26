@@ -17,7 +17,9 @@
 ## Behavior
 
 - Request Scryer's personal list sync and media server signal sync at startup.
-  Repeat independently every SYNC_INTERVAL_SEC (default 60) and 15 minutes.
+  Retry a failed startup request once after 15 seconds or at its next run,
+  whichever comes first. Schedule subsequent requests independently.
+  Use SYNC_INTERVAL_SEC for lists (default 60) and 15 minutes for history.
   A failure in one must not prevent the other. Log requests as queued, not
   completed. Scryer owns job execution and results.
 - Scryer owns provider authentication, list membership, title acquisition,
@@ -49,6 +51,9 @@
   Keep intentionally shared interfaces public; do not access another module's
   private implementation in application code.
 - Document public functions, classes, and properties with concise docstrings.
+  Describe the whole operation, including its result or side effects. Read the
+  final text without the diff and check it against the implementation. Keep
+  branch-specific rationale next to the branch it explains.
   Use comments, not docstrings, for non-obvious private implementation details.
 - Keep runtime references rename-safe with symbols or framework metadata and
   explicit package attributes. Keep external contracts literal; do not add

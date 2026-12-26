@@ -2,13 +2,13 @@
 
 Trigger two Scryer GraphQL operations at startup and on independent timers.
 
-| Operation | Scope | Default interval |
-| --- | --- | --- |
-| `syncAllLists(scope: PERSONAL)` | Key owner's enabled personal lists | 60 s |
-| `triggerJob(jobKey: MEDIA_SERVER_SIGNAL_SYNC)` | Enabled servers | 15 min |
+| Operation                                      | Scope                              | Default interval |
+| ---------------------------------------------- | ---------------------------------- | ---------------- |
+| `syncAllLists(scope: PERSONAL)`                | Key owner's enabled personal lists | 60 s             |
+| `triggerJob(jobKey: MEDIA_SERVER_SIGNAL_SYNC)` | Enabled servers                    | 15 min           |
 
-Scryer runs the jobs asynchronously. Check **Lists** and **System → Jobs** for
-results. The worker stores only logs. Existing state and tokens stay untouched.
+Scryer queues the requests. Check **Lists** for watchlist results and
+**System → Jobs** for watch-history results.
 
 ## Scryer setup
 
@@ -93,15 +93,22 @@ From a clean working tree, publish the current commit as `latest`:
 ./scripts/release.sh
 ```
 
-This moves and pushes only the `latest` tag, using your configured Git signing
-and authentication. Deployments using `#latest` build that release on their
-next deployment.
+The script builds and commits any changes it produces.
+It then moves the `latest` git tag to the resulting commit and pushes
+the current branch and tag together to `origin`.
+Deployments using `#latest` pick up the release on their next build.
 
 ## Development
 
-Requires Python 3.14+ and uv. Run from the repository root:
+**Requirements**:
+
+- Python 3.14+,
+- and uv.
+
+The build upgrades dependencies and applies formatting, lint, and spelling fixes
+before packaging.
 
 ```sh
-./scripts/build.sh # Ruff fixes, formatting, and package build
-uv run --locked python -m app
+./scripts/build.sh
+uv run python -m app
 ```
